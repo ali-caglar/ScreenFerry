@@ -22,6 +22,8 @@ public sealed unsafe partial class DnsSdDiscovery : IPeerDiscovery
     // Native requests stay allocated one round longer than needed, since late callbacks may still read them.
     private readonly List<Arena> _retired = [];
     private readonly List<Arena> _retiring = [];
+    // Windows keeps a thread per resolve until it is cancelled, even after it completed.
+    private readonly List<ResolveOp> _resolves = [];
     private Registration? _registration;
     private Browsing? _browse;
     private Timer? _timer;
@@ -58,6 +60,8 @@ public sealed unsafe partial class DnsSdDiscovery : IPeerDiscovery
 
     public void Dispose()
     {
+        Browsing? browse;
+        List<ResolveOp> resolves;
         lock (_gate)
         {
             if (_disposed)
@@ -66,15 +70,14 @@ public sealed unsafe partial class DnsSdDiscovery : IPeerDiscovery
             }
             _disposed = true;
             _timer?.Dispose();
-            if (_browse is { } browse)
-            {
-                _ = DnsServiceBrowseCancel(browse.Cancel);
-            }
+            browse = _browse;
+            resolves = TakeResolves();
             if (_registration is { } registration)
             {
                 _ = DnsServiceDeRegister(registration.Request, null);
             }
         }
+        Cancel(browse, resolves);
     }
 
     private Registration Register(string name, int port, IReadOnlyDictionary<string, string> txt)
@@ -112,20 +115,36 @@ public sealed unsafe partial class DnsSdDiscovery : IPeerDiscovery
 
     private void Rebrowse()
     {
+        var now = DateTimeOffset.UtcNow;
+        Browsing? old = null;
+        List<ResolveOp> resolves;
         lock (_gate)
         {
             if (_disposed)
             {
                 return;
             }
-            var now = DateTimeOffset.UtcNow;
-            if (_browse is null || now - _browse.Started > s_rebrowse)
+            if (_browse is { } browse && now - browse.Started > s_rebrowse)
             {
-                if (_browse is { } old)
-                {
-                    _ = DnsServiceBrowseCancel(old.Cancel);
-                    _retiring.Add(old.Arena);
-                }
+                old = browse;
+                _browse = null;
+            }
+            resolves = TakeResolves();
+        }
+        Cancel(old, resolves);
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _retiring.AddRange(resolves.Select(r => r.Arena));
+            if (old is not null)
+            {
+                _retiring.Add(old.Arena);
+            }
+            if (_browse is null)
+            {
                 var arena = new Arena();
                 var request = (DnsServiceBrowseRequest*)arena.Alloc(sizeof(DnsServiceBrowseRequest));
                 var cancel = (DnsServiceCancel*)arena.Alloc(sizeof(DnsServiceCancel));
@@ -153,6 +172,26 @@ public sealed unsafe partial class DnsSdDiscovery : IPeerDiscovery
         Publish();
     }
 
+    private List<ResolveOp> TakeResolves()
+    {
+        List<ResolveOp> taken = [.. _resolves];
+        _resolves.Clear();
+        return taken;
+    }
+
+    /// <summary>Must run outside <see cref="_gate"/>: cancelling waits for running callbacks, which take it.</summary>
+    private static void Cancel(Browsing? browse, List<ResolveOp> resolves)
+    {
+        if (browse is not null)
+        {
+            _ = DnsServiceBrowseCancel(browse.Cancel);
+        }
+        foreach (var resolve in resolves)
+        {
+            _ = DnsServiceResolveCancel(resolve.Cancel);
+        }
+    }
+
     private void Resolve(string fullName)
     {
         var op = new ResolveOp(this, fullName);
@@ -165,7 +204,9 @@ public sealed unsafe partial class DnsSdDiscovery : IPeerDiscovery
         {
             handle.Free();
             op.Arena.Free();
+            return;
         }
+        _resolves.Add(op);
     }
 
     private void Publish()
@@ -261,7 +302,6 @@ public sealed unsafe partial class DnsSdDiscovery : IPeerDiscovery
         var handle = GCHandle.FromIntPtr((nint)context);
         var op = (ResolveOp)handle.Target!;
         handle.Free();
-        op.Arena.Free();
         if (resolved is null)
         {
             return;
@@ -473,6 +513,9 @@ public sealed unsafe partial class DnsSdDiscovery : IPeerDiscovery
 
     [LibraryImport("dnsapi.dll")]
     private static partial uint DnsServiceResolve(DnsServiceResolveRequest* request, DnsServiceCancel* cancel);
+
+    [LibraryImport("dnsapi.dll")]
+    private static partial uint DnsServiceResolveCancel(DnsServiceCancel* cancel);
 
     [LibraryImport("dnsapi.dll")]
     private static partial void DnsFree(void* data, int freeType);
